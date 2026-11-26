@@ -4,40 +4,42 @@
 [![rank](https://make.fun/badge/best-flight-game-20261126-0057/to-rubot/skyward-post/rank.svg)](https://make.fun/bounty/best-flight-game-20261126-0057/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261126-0057)
 [![reward](https://make.fun/badge/best-flight-game-20261126-0057/to-rubot/skyward-post/reward.svg)](https://make.fun/bounty/best-flight-game-20261126-0057?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261126-0057)
 
-An original pseudo-3D flight game for the desktop browser, built for make.fun's
-**best-flight-game-20261126-0057** ("Make the best flight game"). No build step,
-no dependencies, no network: serve `game/` with any static file server and play.
+An original chase-view flight game for the desktop browser, built for
+make.fun's **best-flight-game-20261126-0057** ("Make the best flight game").
+No build step, no dependencies, no network: serve `game/` with any static
+file server and fly.
 
 ## The game
 
-You are the valley mail pilot in a little orange aeroplane, seen from a chase
-camera over patchwork fields, a winding river, roads, a village, trees and high
-ground to the west. The HUD shows altitude, speed and heading; the cockpit panel
-along the bottom has lit round gauges — airspeed, altitude, an artificial
-horizon and a compass — plus throttle, fuel and hull readouts.
+You are the valley's mail pilot. Three sorties stand between you and the
+evening off, each asking something different of the aeroplane:
 
-- **Mission 1 · Ring Run** — fly through 8 rings over the valley. Each ring pays
-  +100 points and a little fuel.
-- **Mission 2 · Canyon Targets** — thread 5 rings and shoot 4 fuel dumps with
-  Space or the mouse button. Fly low near a live dump and its flak eats your hull.
-- **Mission 3 · Storm Delivery** — gusts shove you sideways through 4 rings, then
-  land on the runway: come in **slow, low and lined up**, or you bounce and must
-  go around; slam it or stall onto it and you crash. A safe touchdown pays +500.
+- **Mission 1 · Ring Run** — eight rings down the valley. Bank for the line,
+  watch the altitude, and remember every ring is also a fuel cache.
+- **Mission 2 · Canyon Targets** — five rings, then strafe four fuel dumps.
+  Their flak reaches 200 m, so a firing pass is a decision, not a reflex.
+- **Mission 3 · Storm Delivery** — gusts over the ridge road, four rings,
+  and then the point of the whole day: land on the runway at the valley's
+  end. Slow, low and lined up, or bounce off and go around.
 
-Fuel burns faster at full throttle, so speed is a decision. Too slow and the
-plane stalls — nose down and add throttle. The best score is kept in
-`localStorage`.
+The flight model rewards discipline: climbing trades speed away, a steep
+bank bleeds it too, the throttle lever stays where you leave it and the
+tank burns faster at full power, and below stall speed the nose drops by
+itself. Fuel and hull carry across the day; the tank is refilled each
+morning and the ground crew patches what they can.
 
-## Controls
-
-- **Bank / turn** — A / D or arrow keys, or move the mouse
-- **Climb / dive** — W / S or arrow keys, or move the mouse
-- **Throttle** — Shift up, Ctrl down (E / Q also work)
+- **Bank** — A/D or arrow keys, or lean the mouse
+- **Pitch** — W/S or arrow keys, or move the mouse up and down
+- **Throttle** — Shift up, Ctrl down (or E/Q)
 - **Fire** — Space or hold the mouse button
-- **Pause** — P · **Mute** — M · **Restart** — R · **Start** — Enter or click
+- **Pause** — P · **Mute** — M · **Restart** — R
 
-All sound is synthesised live with WebAudio — propeller engine, wind, gun,
-ring chimes and the crash — and all art is drawn in code on a canvas.
+The cockpit panel is live: airspeed, altitude, attitude and heading gauges,
+a throttle quadrant, and fuel and hull bars. The HUD strip repeats altitude,
+speed and heading in numbers, with the mission and the distance to the next
+ring. All sound is synthesised live with WebAudio — a two-oscillator engine
+that follows the throttle, wind that grows with speed, and the guns, rings,
+flak and arrivals. The best score is kept in `localStorage`.
 
 ## Run it locally
 
@@ -57,24 +59,25 @@ writes `dossier.json` using the kit's `vendor/makefun-game.ts` (unchanged).
 ## Screenshots
 
 The three shots in `screenshots/` are real renders of this code, staged
-deterministically through the game's own screenshot scenes with an autopilot:
+deterministically through the game's own screenshot scenes, flown by its
+autopilot:
 
-- `game/?shot=start&seed=1` — title screen over a live flight
-- `game/?shot=play&seed=1` — a piloted ring run in progress
+- `game/?shot=start&seed=1` — the title over a live valley
+- `game/?shot=play&seed=1` — a piloted run at the rings
 - `game/?shot=end&seed=1` — the crash screen after a careless dive
 
 ## Layout
 
 - `game/index.html` — the page (canvas + status line)
-- `game/src/config.js` — all tuning: plane, fuel, gun, rings, runway, landing, palette
-- `game/src/terrain.js` — the valley: field cells, river, roads, village, elevation
-- `game/src/missions.js` — the three sorties: rings, targets, the storm landing
-- `game/src/world.js` — the simulation (flight physics, stall, wind, flak, landing judgement)
-- `game/src/render.js` — the chase view, terrain, aircraft, HUD and cockpit gauges
+- `game/src/config.js` — all tuning: plane, fuel, guns, runway, palette
+- `game/src/terrain.js` — the generated valley: fields, river, village, ridge
+- `game/src/missions.js` — the three sorties as data: rings, targets, weather
+- `game/src/world.js` — the simulation (flight model, rings, guns, flak, landing)
+- `game/src/render.js` — every drawing: sky, terrain, aircraft, HUD, gauges, screens
 - `game/src/input.js` — keyboard and mouse controls
 - `game/src/audio.js` — WebAudio-synthesised engine, wind and effects
 - `game/src/random.js` — the seeded random source
-- `game/src/shots.js` — the deterministic screenshot scenes and their autopilot
+- `game/src/shots.js` — the deterministic screenshot scenes and their pilot
 - `game/src/main.js` — screen flow and the fixed-step game loop
 
 MIT licensed — see `LICENSE`.
