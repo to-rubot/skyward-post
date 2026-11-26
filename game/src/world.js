@@ -1,276 +1,299 @@
-// The flight simulation: one plane over the valley, its physics (throttle, banked
-// turns, stall, wind), fuel and hull, the gun, ring and target checks, flak, ground
-// collision, and the runway landing judgement. No drawing and no DOM here.
+// The flight simulation and the rules of the three sorties, with no drawing
+// and no browser in it. The plane is a point in world metres with a heading,
+// an altitude, a speed, a throttle, a bank and a pitch; step() advances one
+// fixed step under the pilot's controls and returns what happened as event
+// flags, so the caller can play sounds and change screens without the world
+// knowing about either.
 
-import { FUEL, GUN, HULL, LANDING, PLANE, RING, RUNWAY } from './config.js';
-import { MISSIONS } from './missions.js';
-import { elevationAt } from './terrain.js';
+import { FUEL, GUNS, HULL, PLANE, RING, RUNWAY } from './config.js';
+import { MISSIONS, missionCourse } from './missions.js';
+import { groundHeightAt } from './terrain.js';
 
 export const EVENT_RING = 1;
-export const EVENT_TARGET = 2;
-export const EVENT_CRASH = 4;
-export const EVENT_LANDED = 8;
-export const EVENT_MISSION = 16;
-export const EVENT_BOUNCE = 32;
-export const EVENT_SHOT = 64;
-export const EVENT_FLAK = 128;
+export const EVENT_SHOOT = 2;
+export const EVENT_TARGET_DOWN = 4;
+export const EVENT_FLAK = 8;
+export const EVENT_WARN = 16;
+export const EVENT_CRASH = 32;
+export const EVENT_LANDED = 64;
+export const EVENT_BOUNCE = 128;
+export const EVENT_MISSION = 256;
 
 const TAU = Math.PI * 2;
-export function wrapAngle(a) {
-  while (a > Math.PI) a -= TAU;
-  while (a < -Math.PI) a += TAU;
-  return a;
+
+/** Wrap an angle to (-PI, PI]. */
+export function wrapAngle(angle) {
+  let wrapped = angle % TAU;
+  if (wrapped > Math.PI) wrapped -= TAU;
+  if (wrapped < -Math.PI) wrapped += TAU;
+  return wrapped;
 }
-export function headingTo(from, to) {
-  return Math.atan2(to.x - from.x, -(to.y - from.y));
+
+/** Heading in degrees clockwise from north, 0..359, for the HUD and compass. */
+export function headingDegrees(heading) {
+  const degrees = Math.round((heading * 180) / Math.PI);
+  return ((degrees % 360) + 360) % 360;
 }
 
 export function createWorld(random) {
+  const plane = {
+    x: 0, y: 0, heading: 0, altitude: PLANE.startAltitude,
+    speed: PLANE.startSpeed, throttle: 0.55, bank: 0, pitch: 0,
+    sink: 0, stalled: false,
+  };
   const state = {
-    time: 0,
-    plane: null,
+    plane,
     missionIndex: 0,
     rings: [],
     targets: [],
-    bullets: [],
-    particles: [],
+    ringsPassed: 0,
+    targetsDown: 0,
     score: 0,
-    shotsFired: 0,
+    fuel: FUEL.start,
+    hull: HULL.start,
+    elapsed: 0,
     gunCooldown: 0,
-    gust: { x: 0, phase: 0 },
+    flakTimer: 0,
+    warnTimer: 0,
+    gustPhase: random() * TAU,
+    banner: '',
+    bannerTimer: 0,
     message: '',
-    messageTime: 0,
-    warning: '',
-    over: false,
-    won: false,
-    endReason: '',
+    crashed: false,
+    crashReason: '',
+    landed: false,
+    finished: false,
   };
 
-  function loadMission(index, keepScore) {
-    const m = MISSIONS[index];
+  function startMission(index) {
+    const course = missionCourse(index);
     state.missionIndex = index;
-    state.rings = m.rings.map((r) => ({ ...r }));
-    state.targets = m.targets.map((t) => ({ ...t }));
-    state.bullets = [];
-    if (!keepScore) {
-      const first = m.rings[0];
-      state.plane = {
-        x: first ? first.x : 0, y: (first ? first.y : 0) + 1500,
-        altitude: PLANE.startAltitude, heading: 0,
-        speed: PLANE.startSpeed, throttle: 0.62, bank: 0, pitch: 0,
-        fuel: m.fuel, hull: HULL.start, descent: 0,
-      };
-      state.score = 0;
-    } else {
-      state.plane.fuel = Math.min(100, state.plane.fuel + 45);
-      state.plane.hull = Math.min(100, state.plane.hull + 25);
-      state.message = m.name;
-      state.messageTime = 3.5;
-    }
-    state.over = false;
-    state.won = false;
+    state.rings = course.rings;
+    state.targets = course.targets;
+    state.ringsPassed = 0;
+    state.targetsDown = 0;
+    plane.x = 0;
+    plane.y = 0;
+    plane.heading = 0;
+    plane.altitude = PLANE.startAltitude;
+    plane.speed = PLANE.startSpeed;
+    plane.throttle = 0.55;
+    plane.bank = 0;
+    plane.pitch = 0;
+    plane.stalled = false;
+    state.fuel = FUEL.start;
+    if (index > 0) state.hull = Math.min(HULL.start, state.hull + HULL.repairPerMission);
+    state.banner = MISSIONS[index].name;
+    state.bannerTimer = 3.2;
+    state.message = MISSIONS[index].brief;
   }
 
   function reset() {
-    state.time = 0;
     state.score = 0;
-    state.shotsFired = 0;
-    state.particles = [];
-    state.message = MISSIONS[0].name;
-    state.messageTime = 3.5;
-    state.warning = '';
-    state.endReason = '';
-    loadMission(0, false);
-  }
-
-  function nextObjective() {
-    const r = state.rings.find((ring) => !ring.passed);
-    if (r) return { kind: 'ring', x: r.x, y: r.y, altitude: r.altitude, label: 'Next ring' };
-    const t = state.targets.find((target) => !target.hit);
-    if (t && state.missionIndex === 1) {
-      // Targets can be shot while rings remain, but guide to rings first is wrong once
-      // rings are done; targets are also valid objectives during the mission.
-    }
-    if (t) return { kind: 'target', x: t.x, y: t.y, altitude: 60, label: 'Fuel dump target' };
-    if (MISSIONS[state.missionIndex].landing) {
-      return { kind: 'runway', x: RUNWAY.x, y: RUNWAY.y + RUNWAY.length / 2, altitude: 15, label: 'Runway — land slow, low, lined up' };
-    }
-    return null;
+    state.hull = HULL.start;
+    state.elapsed = 0;
+    state.crashed = false;
+    state.crashReason = '';
+    state.landed = false;
+    state.finished = false;
+    startMission(0);
   }
 
   function crash(reason) {
-    state.over = true;
-    state.won = false;
-    state.endReason = reason;
-    for (let i = 0; i < 26; i += 1) {
-      state.particles.push({
-        x: state.plane.x, y: state.plane.y, altitude: Math.max(4, state.plane.altitude),
-        vx: (random() - 0.5) * 60, vy: (random() - 0.5) * 60, vz: random() * 26,
-        life: 0.9 + random() * 0.8, kind: 'fire',
-      });
-    }
+    state.crashed = true;
+    state.crashReason = reason;
     return EVENT_CRASH;
   }
 
-  function checkLanding(dt) {
-    const p = state.plane;
-    const inZone = Math.abs(p.x - RUNWAY.x) < RUNWAY.width / 2 + LANDING.maxLateralOffset
-      && p.y < RUNWAY.y + RUNWAY.length / 2 + 30 && p.y > RUNWAY.y - RUNWAY.length / 2 - 30;
-    if (!inZone || p.altitude > LANDING.maxAltitude) return 0;
-    const headingError = Math.abs(wrapAngle(p.heading - RUNWAY.heading));
-    const lateral = Math.abs(p.x - RUNWAY.x);
-    if (p.speed > LANDING.maxSpeed || headingError > LANDING.maxHeadingError || lateral > LANDING.maxLateralOffset) {
-      state.message = 'Too fast or off line — bounce! Climb away and come around again.';
-      state.messageTime = 3;
-      p.altitude = LANDING.maxAltitude + 26;
-      p.pitch = 0.18;
-      return EVENT_BOUNCE;
-    }
-    if (p.descent < -LANDING.maxDescent || p.speed < LANDING.minSpeed) {
-      return crash(p.descent < -LANDING.maxDescent ? 'You slammed into the runway — too hard a landing.' : 'You stalled onto the runway — too slow on approach.');
-    }
-    state.over = true;
-    state.won = true;
-    state.endReason = 'Down safe. The valley mail is delivered.';
-    state.score += 500;
-    return EVENT_LANDED;
+  function nextRing() {
+    for (const ring of state.rings) if (!ring.passed) return ring;
+    return null;
   }
 
-  // control: {bankInput -1..1, pitchInput -1..1, throttleDelta, fire}
-  function step(dt, control) {
-    if (state.over) return 0;
+  function objectivesDone() {
+    if (nextRing() !== null) return false;
+    for (const target of state.targets) if (target.alive) return false;
+    return true;
+  }
+
+  function stepFlight(dt, controls) {
     let events = 0;
-    const p = state.plane;
-    const mission = MISSIONS[state.missionIndex];
-    state.time += dt;
-    if (state.messageTime > 0) state.messageTime -= dt;
+    state.elapsed += dt;
 
-    // Controls: bank and pitch ease toward the stick, so the plane feels weighted.
-    p.bank += Math.max(-PLANE.bankRate * dt, Math.min(PLANE.bankRate * dt, control.bankInput * PLANE.maxBank - p.bank));
-    p.pitch += Math.max(-PLANE.pitchRate * dt, Math.min(PLANE.pitchRate * dt, control.pitchInput * PLANE.maxPitch - p.pitch));
-    p.throttle = Math.max(0, Math.min(1, p.throttle + control.throttleDelta * dt * 0.55));
+    // Throttle: the lever moves while the keys are held, and stays where it
+    // was left — flying fast everywhere is how you run the tank dry.
+    if (controls.throttleUp) plane.throttle = Math.min(1, plane.throttle + dt * 0.55);
+    if (controls.throttleDown) plane.throttle = Math.max(0, plane.throttle - dt * 0.55);
 
-    // Storm gusts: a slow sine shove plus seeded jitter, only as strong as the mission says.
-    state.gust.phase += dt * 0.7;
-    const gustX = mission.wind * (Math.sin(state.gust.phase) * 7 + Math.sin(state.gust.phase * 2.7) * 3);
-    p.x += gustX * dt * mission.wind;
+    // Bank follows the stick; the turn rate grows with bank and speed, and a
+    // steep bank bleeds speed, which is the discipline the rings ask for.
+    const wantedBank = controls.bank * PLANE.maxBank;
+    plane.bank += Math.max(-PLANE.bankRate * dt, Math.min(PLANE.bankRate * dt, wantedBank - plane.bank));
+    plane.heading = wrapAngle(plane.heading + Math.sin(plane.bank) * plane.speed * PLANE.turnFactor * dt);
 
-    // Speed from throttle, drag, and trading height for speed in a dive.
-    const accel = p.throttle * PLANE.throttleAccel - PLANE.drag * p.speed * p.speed - Math.sin(p.pitch) * 9.5;
-    p.speed = Math.max(PLANE.minSpeed, Math.min(PLANE.maxSpeed + 18, p.speed + accel * dt));
+    // Pitch follows its stick too. Climbing trades speed away, diving gains
+    // it back; the throttle sets the speed the plane settles toward.
+    const wantedPitch = plane.stalled ? -0.55 : controls.pitch;
+    plane.pitch += Math.max(-3 * dt, Math.min(3 * dt, wantedPitch - plane.pitch));
+    const targetSpeed = PLANE.minSpeed + plane.throttle * (PLANE.maxSpeed - PLANE.minSpeed);
+    plane.speed += (targetSpeed - plane.speed) * Math.min(1, PLANE.throttleAccel * dt * 0.22);
+    plane.speed -= plane.pitch * 9.5 * dt;
+    plane.speed -= Math.abs(Math.sin(plane.bank)) * 7 * dt;
+    plane.speed = Math.max(14, Math.min(PLANE.maxSpeed + 12, plane.speed));
 
-    // Banked turn: tighter at moderate speed, wallowing when very fast or near stall.
-    const turnAuthority = Math.max(0.25, Math.min(1.15, 46 / Math.max(p.speed, 18)));
-    p.heading = wrapAngle(p.heading + Math.sin(p.bank) * 1.05 * turnAuthority * dt);
+    // Stall: too slow and the nose drops by itself until speed recovers.
+    const wasStalled = plane.stalled;
+    plane.stalled = plane.speed < PLANE.stallSpeed;
+    if (plane.stalled && !wasStalled) events |= EVENT_WARN;
 
-    // Climb from pitch and speed; a stall drops the nose and the plane with it.
-    const stalled = p.speed < PLANE.stallSpeed && p.altitude > elevationAt(p.x, p.y) + 12;
-    let climb = Math.sin(p.pitch) * p.speed * 0.62 - PLANE.idleSink;
-    if (stalled) climb -= (PLANE.stallSpeed - p.speed) * 0.55;
-    p.descent = climb;
-    p.altitude += climb * dt;
-
-    const fx = Math.sin(p.heading);
-    const fy = -Math.cos(p.heading);
-    p.x += fx * p.speed * dt;
-    p.y += fy * p.speed * dt;
-
-    // Fuel and the decisions it forces.
-    p.fuel -= (FUEL.burnBase + FUEL.burnThrottle * p.throttle) * dt;
-    if (p.fuel <= 0) {
-      p.fuel = 0;
-      p.throttle = 0;
-      if (p.altitude <= elevationAt(p.x, p.y) + PLANE.groundClearance + 2) return crash('Out of fuel — you came down in the fields.');
+    // Storm gusts on the last sortie push the nose and the altitude around.
+    let gustSink = 0;
+    if (MISSIONS[state.missionIndex].gust > 0) {
+      state.gustPhase += dt * 0.7;
+      gustSink = Math.sin(state.gustPhase * 2.3) * 2.6;
+      plane.heading = wrapAngle(plane.heading + Math.sin(state.gustPhase * 1.7) * 0.05 * dt);
     }
 
-    state.warning = stalled ? 'STALL — nose down, add throttle'
-      : p.fuel < FUEL.lowWarning ? 'LOW FUEL'
-        : p.hull < 35 ? 'HULL CRITICAL' : '';
-
-    // The gun: short-lived tracers flying the plane's line.
-    state.gunCooldown -= dt;
-    if (control.fire && state.gunCooldown <= 0 && p.fuel > 0) {
-      state.gunCooldown = GUN.cooldown;
-      state.shotsFired += 1;
-      events |= EVENT_SHOT;
-      state.bullets.push({
-        x: p.x + fx * 20, y: p.y + fy * 20, altitude: p.altitude - 2,
-        vx: fx * 420, vy: fy * 420, vz: climb * 2.4 - 14, life: GUN.range / 420,
-      });
+    plane.sink = plane.pitch * PLANE.climbRate * Math.min(1, plane.speed / PLANE.cruiseSpeed) - PLANE.baseSink + gustSink;
+    if (state.fuel <= 0) {
+      plane.sink -= 3.5; // a dead engine glides, and glides descend
+      plane.speed = Math.max(14, plane.speed - 6 * dt);
     }
-    for (const b of state.bullets) {
-      b.x += b.vx * dt; b.y += b.vy * dt; b.altitude += b.vz * dt; b.life -= dt;
-      for (const t of state.targets) {
-        if (t.hit) continue;
-        const d = Math.hypot(b.x - t.x, b.y - t.y);
-        if (d < GUN.targetRadius && b.altitude < 70) {
-          t.hit = true;
-          state.score += GUN.points;
-          events |= EVENT_TARGET;
-          state.message = 'Fuel dump destroyed +150';
-          state.messageTime = 2;
-          for (let i = 0; i < 14; i += 1) state.particles.push({ x: t.x, y: t.y, altitude: 10, vx: (random() - 0.5) * 44, vy: (random() - 0.5) * 44, vz: random() * 22, life: 0.8 + random() * 0.6, kind: 'fire' });
-        }
-      }
-      if (b.altitude <= elevationAt(b.x, b.y)) b.life = 0;
-    }
-    state.bullets = state.bullets.filter((b) => b.life > 0);
+    plane.altitude += plane.sink * dt;
 
-    // Flak around live targets on mission 2.
-    if (state.missionIndex === 1 && p.altitude < 200) {
-      for (const t of state.targets) {
-        if (!t.hit && Math.hypot(p.x - t.x, p.y - t.y) < 430) {
-          p.hull -= 26 * dt;
-          events |= EVENT_FLAK;
-          if (random() < 0.3) state.particles.push({ x: p.x + (random() - 0.5) * 90, y: p.y + (random() - 0.5) * 90, altitude: p.altitude + (random() - 0.5) * 30, vx: 0, vy: 0, vz: 4, life: 0.4, kind: 'flak' });
-          if (p.hull <= 0) return crash('Flak tore the plane apart over the canyon.');
-        }
-      }
-    }
+    const forwardX = Math.sin(plane.heading);
+    const forwardY = -Math.cos(plane.heading);
+    plane.x += forwardX * plane.speed * dt;
+    plane.y += forwardY * plane.speed * dt;
 
-    // Rings: passing near the centre in the plane of the ring counts.
-    for (const r of state.rings) {
-      if (r.passed) continue;
-      const d = Math.hypot(p.x - r.x, p.y - r.y);
-      if (d < 110 && Math.abs(p.altitude - r.altitude) < 78) {
-        r.passed = true;
-        state.score += RING.points;
-        p.fuel = Math.min(100, p.fuel + FUEL.ringBonus);
+    // Fuel and timers.
+    if (state.fuel > 0) state.fuel = Math.max(0, state.fuel - (FUEL.burnBase + plane.throttle * FUEL.burnThrottle) * dt);
+    if (state.gunCooldown > 0) state.gunCooldown -= dt;
+    if (state.bannerTimer > 0) state.bannerTimer -= dt;
+    if (state.warnTimer > 0) state.warnTimer -= dt;
+    if ((plane.stalled || state.fuel <= FUEL.lowWarning) && state.warnTimer <= 0) {
+      events |= EVENT_WARN;
+      state.warnTimer = 1.4;
+    }
+    return events;
+  }
+
+  function stepRingsAndTargets(dt, controls) {
+    let events = 0;
+
+    const ring = nextRing();
+    if (ring !== null) {
+      const dx = ring.x - plane.x;
+      const dy = ring.y - plane.y;
+      const dz = ring.altitude - plane.altitude;
+      if (Math.sqrt(dx * dx + dy * dy + dz * dz) < RING.radius + plane.speed * dt) {
+        ring.passed = true;
+        state.ringsPassed += 1;
+        state.score += RING.score;
+        state.fuel = Math.min(FUEL.start, state.fuel + FUEL.ringBonus);
         events |= EVENT_RING;
-        state.message = `Ring clear +${RING.points} · fuel +${FUEL.ringBonus}`;
-        state.messageTime = 2;
-        for (let i = 0; i < 10; i += 1) state.particles.push({ x: r.x, y: r.y, altitude: r.altitude, vx: (random() - 0.5) * 30, vy: (random() - 0.5) * 30, vz: (random() - 0.5) * 16, life: 0.6, kind: 'spark' });
-      }
-    }
-    for (const pt of state.particles) {
-      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.altitude += pt.vz * dt; pt.life -= dt;
-    }
-    state.particles = state.particles.filter((pt) => pt.life > 0);
-
-    // Mission complete?
-    const ringsDone = state.rings.every((r) => r.passed);
-    const targetsDone = state.targets.every((t) => t.hit);
-    if (ringsDone && targetsDone && !mission.landing) {
-      if (state.missionIndex + 1 < MISSIONS.length) {
-        loadMission(state.missionIndex + 1, true);
-        events |= EVENT_MISSION;
-        return events;
       }
     }
 
-    // Ground and landing.
-    const ground = elevationAt(p.x, p.y);
-    if (p.altitude <= ground + PLANE.groundClearance) {
-      if (mission.landing && ringsDone) {
-        const landingEvents = checkLanding(dt);
-        if (landingEvents) return events | landingEvents;
+    // Guns: a burst every cooldown while firing; a target inside the cone
+    // ahead and below the guns takes a hit.
+    if (controls.fire && state.gunCooldown <= 0) {
+      state.gunCooldown = GUNS.cooldown;
+      events |= EVENT_SHOOT;
+      const forwardX = Math.sin(plane.heading);
+      const forwardY = -Math.cos(plane.heading);
+      for (const target of state.targets) {
+        if (!target.alive) continue;
+        const dx = target.x - plane.x;
+        const dy = target.y - plane.y;
+        const ahead = dx * forwardX + dy * forwardY;
+        const lateral = Math.abs(dx * forwardY - dy * forwardX);
+        if (ahead > 20 && ahead < GUNS.range && lateral < GUNS.cone && plane.altitude < 320) {
+          target.hits += 1;
+          if (target.hits >= GUNS.hitsToKill) {
+            target.alive = false;
+            state.targetsDown += 1;
+            state.score += RING.targetScore;
+            events |= EVENT_TARGET_DOWN;
+          }
+        }
       }
-      return crash(ground > 40 ? 'You flew into the high ground.' : 'You hit the ground — the valley floor is unforgiving.');
     }
-    if (p.altitude > 900) p.altitude = 900;
+
+    // Flak: live dumps shoot back at a low attacker, in bursts.
+    if (state.flakTimer > 0) state.flakTimer -= dt;
+    if (plane.altitude < 200 && state.flakTimer <= 0) {
+      for (const target of state.targets) {
+        if (!target.alive) continue;
+        const dx = target.x - plane.x;
+        const dy = target.y - plane.y;
+        if (dx * dx + dy * dy < 420 * 420) {
+          state.flakTimer = 1.1;
+          state.hull -= HULL.flakDamage;
+          events |= EVENT_FLAK;
+          if (state.hull <= 0) {
+            state.hull = 0;
+            events |= crash('Shot down by flak over the dumps.');
+          }
+          break;
+        }
+      }
+    }
+    return events;
+  }
+
+  function stepGround() {
+    const ground = groundHeightAt(plane.x, plane.y);
+    if (plane.altitude > ground + 1.5) return 0;
+
+    // Touchdown: on the last sortie the runway is a landing, anywhere else
+    // (or any hard arrival) is a crash the screen can name.
+    if (MISSIONS[state.missionIndex].landing) {
+      const along = RUNWAY.y + RUNWAY.length / 2 - plane.y; // distance past the threshold
+      const onRunway = Math.abs(plane.x - RUNWAY.x) < RUNWAY.width / 2 && along > 0 && along < RUNWAY.length;
+      if (onRunway) {
+        const linedUp = Math.abs(wrapAngle(plane.heading)) < 0.22;
+        if (plane.speed <= RUNWAY.maxLandingSpeed && plane.sink >= -RUNWAY.maxSink && linedUp) {
+          state.landed = true;
+          state.finished = true;
+          state.score += RUNWAY.score;
+          return EVENT_LANDED;
+        }
+        if (plane.sink < -11 || plane.stalled) return crash('Came down too hard on the runway.');
+        state.hull -= HULL.bounceDamage;
+        state.message = 'Too fast or off line — bounced off. Go around and come back slower.';
+        plane.altitude = ground + 26;
+        plane.pitch = 0.35;
+        if (state.hull <= 0) {
+          state.hull = 0;
+          return crash('The bounce broke the aeroplane.');
+        }
+        return EVENT_BOUNCE;
+      }
+    }
+    if (ground > 40) return crash('Flew into the high ground.');
+    return crash(plane.stalled ? 'Stalled and went in.' : 'Flew into the ground.');
+  }
+
+  /** One fixed step. `controls` comes from input.controls(); returns EVENT_* flags. */
+  function step(dt, controls, harmless) {
+    if (state.crashed || state.finished) return 0;
+    let events = stepFlight(dt, controls);
+    if (!harmless) {
+      events |= stepRingsAndTargets(dt, controls);
+      events |= stepGround();
+      if (!state.crashed && !state.finished && objectivesDone() && !MISSIONS[state.missionIndex].landing) {
+        if (state.missionIndex + 1 < MISSIONS.length) {
+          startMission(state.missionIndex + 1);
+          events |= EVENT_MISSION;
+        }
+      }
+      // On the landing sortie, finishing the rings arms the landing: the
+      // world ends only on the runway (or in the ground), as stepGround says.
+    }
     return events;
   }
 
   reset();
-  return { state, step, reset, nextObjective };
+  return { state, reset, step, nextRing };
 }

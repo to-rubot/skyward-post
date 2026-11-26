@@ -1,13 +1,13 @@
-// The renderer: a pseudo-3D chase view. World points are projected by their forward,
-// lateral and vertical offset from a camera trailing the plane; the ground is drawn
-// far-to-near as coloured cells (patchwork fields, river, roads), then the village,
-// trees, runway, rings and targets, then the aircraft itself, the HUD and the lit
-// cockpit gauges along the bottom.
+// Drawing only: the world state in, pixels out. The view is a chase camera
+// behind the aeroplane: world features are projected by their forward,
+// lateral and vertical distance from the plane, the horizon tilts with the
+// bank, and the cockpit panel along the bottom carries lit round gauges for
+// airspeed, altitude, attitude and heading, with the HUD strip on top.
 
-import { FONT, PALETTE, RING, RUNWAY, VIEW } from './config.js';
-import { CELL, cellColour, cellTrees, elevationAt, villageHouses } from './terrain.js';
+import { FONT, PALETTE, RUNWAY, VIEW } from './config.js';
 import { MISSIONS } from './missions.js';
-import { wrapAngle } from './world.js';
+import { FIELD_SIZE, createTerrain, fieldColourAt, riverXAt } from './terrain.js';
+import { headingDegrees } from './world.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
@@ -15,435 +15,502 @@ export const SCREEN_PAUSED = 'paused';
 export const SCREEN_OVER = 'over';
 export const SCREEN_WON = 'won';
 
-const FOCAL = 620;
-const HOUSES = villageHouses();
+const FOCAL = 620; // projection focal length, in screen pixels
+const PANEL_HEIGHT = 148;
+const terrain = createTerrain((() => { let s = 1234567; return () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }; })());
 
 export function createRenderer(canvas) {
-  canvas.width = VIEW.width;
-  canvas.height = VIEW.height;
-  const ctx = canvas.getContext('2d');
+  const context = canvas.getContext('2d');
+  const view = { scale: 1, x: 0, y: 0 };
 
-  function makeProjector(plane) {
+  function resize() {
+    const ratio = window.devicePixelRatio || 1;
+    const width = Math.round(window.innerWidth * ratio);
+    const height = Math.round(window.innerHeight * ratio);
+    canvas.width = width;
+    canvas.height = height;
+    view.scale = Math.min(width / VIEW.width, height / VIEW.height);
+    view.x = (width - VIEW.width * view.scale) / 2;
+    view.y = (height - VIEW.height * view.scale) / 2;
+  }
+
+  function text(value, x, y, size, color, align) {
+    context.font = `${size}px ${FONT}`;
+    context.fillStyle = color;
+    context.textAlign = align;
+    context.fillText(value, x, y);
+  }
+
+  /** Project a world point: returns screen x/y and scale, or null if behind. */
+  function project(plane, wx, wy, walt) {
+    const dx = wx - plane.x;
+    const dy = wy - plane.y;
     const fx = Math.sin(plane.heading);
     const fy = -Math.cos(plane.heading);
-    const rx = Math.cos(plane.heading);
-    const ry = Math.sin(plane.heading);
-    const camX = plane.x - fx * 95;
-    const camY = plane.y - fy * 95;
-    const camAlt = plane.altitude + 27;
-    const horizon = 292 + plane.pitch * 150;
-    const roll = plane.bank * 0.38;
-    const cosR = Math.cos(roll);
-    const sinR = Math.sin(roll);
-    return function project(x, y, altitude) {
-      const dx = x - camX;
-      const dy = y - camY;
-      const fwd = dx * fx + dy * fy;
-      if (fwd < 8) return null;
-      const lat = dx * rx + dy * ry;
-      let sx = VIEW.width / 2 + (lat / fwd) * FOCAL;
-      let sy = horizon - ((altitude - camAlt) / fwd) * FOCAL;
-      const ox = sx - VIEW.width / 2;
-      const oy = sy - horizon;
-      sx = VIEW.width / 2 + ox * cosR - oy * sinR;
-      sy = horizon + ox * sinR + oy * cosR;
-      return { x: sx, y: sy, scale: FOCAL / fwd, depth: fwd };
-    };
+    const forward = dx * fx + dy * fy;
+    if (forward < 12) return null;
+    // The rightward distance: the right vector is (cos h, sin h), which is
+    // (-fy, fx) in terms of the forward vector's parts.
+    const lateral = dx * -fy + dy * fx;
+    const horizon = 318 + plane.pitch * 36;
+    const x = VIEW.width / 2 + (lateral / forward) * FOCAL;
+    // A point's height on screen follows the plane's height above it: ground
+    // points (walt 0) sink below the horizon, a ring at the plane's own
+    // altitude sits on it, and a higher cloud floats above it.
+    const y = horizon + ((plane.altitude - walt) / forward) * FOCAL;
+    return { x, y, groundY: y, scale: FOCAL / forward, forward };
   }
 
   function drawSky(plane) {
-    const grad = ctx.createLinearGradient(0, 0, 0, 430);
-    grad.addColorStop(0, PALETTE.skyTop);
-    grad.addColorStop(0.62, PALETTE.skyMid);
-    grad.addColorStop(1, PALETTE.skyHorizon);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    // Sun and drifting clouds, placed by heading so turning moves them.
-    const sunX = 640 + Math.sin(-plane.heading + 0.7) * 520;
-    ctx.fillStyle = PALETTE.sun;
-    ctx.beginPath(); ctx.arc(sunX, 86, 30, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = PALETTE.cloud;
-    for (let i = 0; i < 7; i += 1) {
-      const cx = ((i * 263 + Math.sin(plane.heading + i) * 160 + 1280) % 1400) - 60;
-      const cy = 52 + (i % 3) * 44;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, 52, 15, 0, 0, Math.PI * 2);
-      ctx.ellipse(cx + 30, cy + 4, 36, 12, 0, 0, Math.PI * 2);
-      ctx.fill();
+    const horizon = 318 + plane.pitch * 36;
+    const gradient = context.createLinearGradient(0, 0, 0, horizon + 60);
+    gradient.addColorStop(0, PALETTE.skyTop);
+    gradient.addColorStop(1, PALETTE.skyHorizon);
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, VIEW.width, horizon + 60);
+    // Sun, fixed high to the east.
+    context.fillStyle = PALETTE.sun;
+    context.beginPath();
+    context.arc(1050, 92, 40, 0, Math.PI * 2);
+    context.fill();
+    // Clouds: projected like very distant, high features.
+    context.fillStyle = PALETTE.cloud;
+    for (const cloud of terrain.clouds) {
+      const point = project(plane, cloud.x, cloud.y, cloud.altitude);
+      if (point === null || point.x < -220 || point.x > VIEW.width + 220) continue;
+      const size = cloud.size * point.scale * 0.4;
+      if (size < 6) continue;
+      context.beginPath();
+      context.ellipse(point.x, point.y, size, size * 0.32, 0, 0, Math.PI * 2);
+      context.ellipse(point.x + size * 0.5, point.y + size * 0.1, size * 0.7, size * 0.26, 0, 0, Math.PI * 2);
+      context.fill();
     }
-    // Distant mountain ridge on the horizon.
-    ctx.fillStyle = PALETTE.mountain;
-    ctx.beginPath();
-    ctx.moveTo(0, 300);
-    for (let x = 0; x <= VIEW.width; x += 64) {
-      const peak = 236 + Math.sin(x * 0.011 + plane.heading * 2.2) * 26 + Math.sin(x * 0.004 - plane.heading) * 18;
-      ctx.lineTo(x, peak);
+    // The far ridge: a silhouette band along the horizon to the north.
+    context.fillStyle = PALETTE.mountain;
+    context.beginPath();
+    context.moveTo(0, horizon + 6);
+    for (let sx = 0; sx <= VIEW.width; sx += 80) {
+      const peak = horizon - 52 - Math.abs(Math.sin(sx * 0.011 + plane.heading * 2.2)) * 66;
+      context.lineTo(sx, peak);
     }
-    ctx.lineTo(VIEW.width, 302); ctx.lineTo(0, 302); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = PALETTE.mountainSnow;
-    for (let x = 32; x < VIEW.width; x += 128) {
-      const peak = 240 + Math.sin(x * 0.011 + plane.heading * 2.2) * 26;
-      ctx.beginPath(); ctx.moveTo(x - 13, peak + 13); ctx.lineTo(x, peak); ctx.lineTo(x + 13, peak + 13); ctx.closePath(); ctx.fill();
-    }
-  }
-
-  function drawGround(plane, project) {
-    const quads = [];
-    const cellX = Math.floor(plane.x / CELL);
-    const cellZ = Math.floor(plane.y / CELL);
-    const range = 13;
-    for (let cz = cellZ - range; cz <= cellZ + range; cz += 1) {
-      for (let cx = cellX - range; cx <= cellX + range; cx += 1) {
-        const x0 = cx * CELL;
-        const y0 = cz * CELL;
-        const corners = [
-          project(x0, y0, elevationAt(x0, y0)),
-          project(x0 + CELL, y0, elevationAt(x0 + CELL, y0)),
-          project(x0 + CELL, y0 + CELL, elevationAt(x0 + CELL, y0 + CELL)),
-          project(x0, y0 + CELL, elevationAt(x0, y0 + CELL)),
-        ];
-        if (corners.some((c) => c === null)) continue;
-        const depth = Math.max(...corners.map((c) => c.depth));
-        if (corners.every((c) => c.x < -220 || c.x > 1500 || c.y < -160 || c.y > 900)) continue;
-        quads.push({ corners, depth, colour: cellColour(cx, cz), cx, cz });
-      }
-    }
-    quads.sort((a, b) => b.depth - a.depth);
-    for (const q of quads) {
-      ctx.fillStyle = q.colour;
-      ctx.beginPath();
-      ctx.moveTo(q.corners[0].x, q.corners[0].y);
-      for (let i = 1; i < 4; i += 1) ctx.lineTo(q.corners[i].x, q.corners[i].y);
-      ctx.closePath(); ctx.fill();
-    }
-    // Trees, after the fields they stand on.
-    for (const q of quads) {
-      for (const tree of cellTrees(q.cx, q.cz)) {
-        const p = project(tree.x, tree.y, elevationAt(tree.x, tree.y));
-        if (!p || p.depth > 1900) continue;
-        const s = tree.s * p.scale;
-        if (s < 1.5) continue;
-        ctx.fillStyle = '#5d4630';
-        ctx.fillRect(p.x - s * 0.08, p.y - s * 0.5, s * 0.16, s * 0.5);
-        ctx.fillStyle = PALETTE.tree;
-        ctx.beginPath(); ctx.arc(p.x, p.y - s * 0.72, s * 0.52, 0, Math.PI * 2); ctx.fill();
-      }
+    context.lineTo(VIEW.width, horizon + 6);
+    context.closePath();
+    context.fill();
+    context.fillStyle = PALETTE.mountainSnow;
+    for (let sx = 40; sx < VIEW.width; sx += 160) {
+      const peak = horizon - 52 - Math.abs(Math.sin(sx * 0.011 + plane.heading * 2.2)) * 66;
+      context.beginPath();
+      context.moveTo(sx - 13, peak + 15);
+      context.lineTo(sx, peak);
+      context.lineTo(sx + 13, peak + 15);
+      context.closePath();
+      context.fill();
     }
   }
 
-  function drawRunway(project) {
-    const hw = RUNWAY.width / 2;
-    const hl = RUNWAY.length / 2;
-    const corners = [
-      project(RUNWAY.x - hw, RUNWAY.y - hl, 0), project(RUNWAY.x + hw, RUNWAY.y - hl, 0),
-      project(RUNWAY.x + hw, RUNWAY.y + hl, 0), project(RUNWAY.x - hw, RUNWAY.y + hl, 0),
+  function drawGround(plane) {
+    const horizon = 318 + plane.pitch * 36;
+    context.fillStyle = PALETTE.fieldB;
+    context.fillRect(0, horizon, VIEW.width, VIEW.height - horizon);
+    // Field cells around the plane, far ones first so near ones overpaint.
+    const cellRange = 9;
+    const centreCellX = Math.floor(plane.x / FIELD_SIZE);
+    const centreCellY = Math.floor(plane.y / FIELD_SIZE);
+    const cells = [];
+    for (let cy = centreCellY - cellRange; cy <= centreCellY + cellRange; cy += 1) {
+      for (let cx = centreCellX - cellRange; cx <= centreCellX + cellRange; cx += 1) {
+        cells.push({ cx, cy });
+      }
+    }
+    cells.sort((a, b) => {
+      const da = (a.cx * FIELD_SIZE - plane.x) ** 2 + (a.cy * FIELD_SIZE - plane.y) ** 2;
+      const db = (b.cx * FIELD_SIZE - plane.x) ** 2 + (b.cy * FIELD_SIZE - plane.y) ** 2;
+      return db - da;
+    });
+    for (const cell of cells) {
+      const x0 = cell.cx * FIELD_SIZE;
+      const y0 = cell.cy * FIELD_SIZE;
+      const corners = [
+        project(plane, x0, y0, 0), project(plane, x0 + FIELD_SIZE, y0, 0),
+        project(plane, x0 + FIELD_SIZE, y0 + FIELD_SIZE, 0), project(plane, x0, y0 + FIELD_SIZE, 0),
+      ];
+      if (corners.some((corner) => corner === null)) continue;
+      context.fillStyle = fieldColourAt(x0 + FIELD_SIZE / 2, y0 + FIELD_SIZE / 2);
+      context.beginPath();
+      context.moveTo(corners[0].x, corners[0].groundY);
+      for (let i = 1; i < 4; i += 1) context.lineTo(corners[i].x, corners[i].groundY);
+      context.closePath();
+      context.fill();
+    }
+    drawRiverAndRoads(plane);
+    drawTreesAndHouses(plane);
+  }
+
+  function drawRiverAndRoads(plane) {
+    // River: a thick polyline down the valley, segment by segment.
+    context.strokeStyle = PALETTE.river;
+    context.lineCap = 'round';
+    for (let y = Math.floor((plane.y + 600) / 200) * 200; y > plane.y - 5200; y -= 200) {
+      const a = project(plane, riverXAt(y), y, 0);
+      const b = project(plane, riverXAt(y - 200), y - 200, 0);
+      if (a === null || b === null) continue;
+      context.lineWidth = Math.max(1.5, 150 * a.scale);
+      context.beginPath();
+      context.moveTo(a.x, a.groundY);
+      context.lineTo(b.x, b.groundY);
+      context.stroke();
+    }
+    // One straight road crosses the valley east-west at y = -4200.
+    context.strokeStyle = PALETTE.road;
+    const roadA = project(plane, -3600, -4200, 0);
+    const roadB = project(plane, 3600, -4200, 0);
+    if (roadA !== null && roadB !== null) {
+      context.lineWidth = Math.max(1.5, 26 * roadA.scale);
+      context.beginPath();
+      context.moveTo(roadA.x, roadA.groundY);
+      context.lineTo(roadB.x, roadB.groundY);
+      context.stroke();
+    }
+  }
+
+  function drawTreesAndHouses(plane) {
+    for (const tree of terrain.trees) {
+      const point = project(plane, tree.x, tree.y, 0);
+      if (point === null || point.forward > 2600) continue;
+      const size = tree.size * point.scale;
+      if (size < 1.6) continue;
+      context.fillStyle = PALETTE.tree;
+      context.beginPath();
+      context.arc(point.x, point.groundY - size * 0.6, size * 0.62, 0, Math.PI * 2);
+      context.fill();
+    }
+    for (const house of terrain.houses) {
+      const point = project(plane, house.x, house.y, 0);
+      if (point === null || point.forward > 3200) continue;
+      const width = house.width * point.scale;
+      const height = width * 0.52;
+      if (width < 2) continue;
+      context.fillStyle = PALETTE.houseWall;
+      context.fillRect(point.x - width / 2, point.groundY - height, width, height);
+      context.fillStyle = PALETTE.houseRoof;
+      context.beginPath();
+      context.moveTo(point.x - width * 0.62, point.groundY - height);
+      context.lineTo(point.x, point.groundY - height * 1.5);
+      context.lineTo(point.x + width * 0.62, point.groundY - height);
+      context.closePath();
+      context.fill();
+    }
+  }
+
+  function drawCourse(plane, state, nextRing) {
+    // The runway, drawn whenever it is in front: a grey strip with a dashed
+    // centreline and threshold marks, standing out from the fields.
+    const rwyCorners = [
+      project(plane, RUNWAY.x - RUNWAY.width / 2, RUNWAY.y - RUNWAY.length / 2, 0),
+      project(plane, RUNWAY.x + RUNWAY.width / 2, RUNWAY.y - RUNWAY.length / 2, 0),
+      project(plane, RUNWAY.x + RUNWAY.width / 2, RUNWAY.y + RUNWAY.length / 2, 0),
+      project(plane, RUNWAY.x - RUNWAY.width / 2, RUNWAY.y + RUNWAY.length / 2, 0),
     ];
-    if (corners.some((c) => c === null)) return;
-    ctx.fillStyle = PALETTE.runway;
-    ctx.beginPath(); ctx.moveTo(corners[0].x, corners[0].y);
-    for (let i = 1; i < 4; i += 1) ctx.lineTo(corners[i].x, corners[i].y);
-    ctx.closePath(); ctx.fill();
-    ctx.strokeStyle = PALETTE.runwayMark;
-    ctx.lineWidth = Math.max(1, corners[0].scale * 3);
-    ctx.setLineDash([18 * corners[0].scale, 14 * corners[0].scale]);
-    const a = project(RUNWAY.x, RUNWAY.y - hl + 30, 0);
-    const b = project(RUNWAY.x, RUNWAY.y + hl - 30, 0);
-    if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
-    ctx.setLineDash([]);
-    // Threshold bars.
-    const t = project(RUNWAY.x, RUNWAY.y + hl - 14, 0);
-    if (t) {
-      ctx.fillStyle = PALETTE.runwayMark;
-      const w = RUNWAY.width * t.scale;
-      ctx.fillRect(t.x - w / 2, t.y - 2, w, Math.max(2, 4 * t.scale));
+    if (rwyCorners.every((corner) => corner !== null)) {
+      context.fillStyle = '#5c6068';
+      context.beginPath();
+      context.moveTo(rwyCorners[0].x, rwyCorners[0].groundY);
+      for (let i = 1; i < 4; i += 1) context.lineTo(rwyCorners[i].x, rwyCorners[i].groundY);
+      context.closePath();
+      context.fill();
+      context.strokeStyle = '#e8e8e8';
+      context.lineWidth = 2;
+      for (let t = 0.08; t < 0.95; t += 0.14) {
+        const a = project(plane, RUNWAY.x, RUNWAY.y - RUNWAY.length / 2 + RUNWAY.length * t, 0);
+        const b = project(plane, RUNWAY.x, RUNWAY.y - RUNWAY.length / 2 + RUNWAY.length * (t + 0.06), 0);
+        if (a === null || b === null) continue;
+        context.beginPath();
+        context.moveTo(a.x, a.groundY);
+        context.lineTo(b.x, b.groundY);
+        context.stroke();
+      }
+    }
+
+    // Ground targets: red fuel dumps with a marker diamond; dead ones smoke grey.
+    for (const target of state.targets) {
+      const point = project(plane, target.x, target.y, 0);
+      if (point === null || point.forward > 4200) continue;
+      const size = Math.max(3, 34 * point.scale);
+      context.fillStyle = target.alive ? PALETTE.target : '#555b63';
+      context.fillRect(point.x - size / 2, point.groundY - size * 0.7, size, size * 0.7);
+      context.fillStyle = target.alive ? PALETTE.warn : '#3c4148';
+      context.beginPath();
+      context.moveTo(point.x, point.groundY - size * 1.7);
+      context.lineTo(point.x + size * 0.28, point.groundY - size * 1.25);
+      context.lineTo(point.x - size * 0.28, point.groundY - size * 1.25);
+      context.closePath();
+      context.fill();
+    }
+
+    // Rings: the next one burns gold and carries the guide arrow; the rest
+    // are orange. Each is drawn as a double circle at its true size.
+    for (const ring of state.rings) {
+      if (ring.passed) continue;
+      const point = project(plane, ring.x, ring.y, ring.altitude);
+      if (point === null || point.forward > 6000) continue;
+      const radius = Math.max(4, 30 * point.scale);
+      const isNext = ring === nextRing;
+      context.strokeStyle = isNext ? PALETTE.ringNext : PALETTE.ring;
+      context.lineWidth = isNext ? 7 : 5;
+      context.beginPath();
+      context.arc(point.x, point.y, radius, 0, Math.PI * 2);
+      context.stroke();
+      context.strokeStyle = 'rgba(255,255,255,0.75)';
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(point.x, point.y, radius * 0.82, 0, Math.PI * 2);
+      context.stroke();
+      if (isNext) {
+        context.fillStyle = PALETTE.ringNext;
+        context.beginPath();
+        context.moveTo(point.x, point.y - radius - 26);
+        context.lineTo(point.x + 11, point.y - radius - 8);
+        context.lineTo(point.x - 11, point.y - radius - 8);
+        context.closePath();
+        context.fill();
+      }
     }
   }
 
-  function drawVillage(project) {
-    const sorted = [...HOUSES].sort((a, b) => Math.hypot(b.x, b.y) - Math.hypot(a.x, a.y));
-    for (const h of sorted) {
-      const p = project(h.x, h.y, 0);
-      if (!p || p.depth > 2400) continue;
-      const w = h.w * p.scale;
-      const ht = h.h * p.scale;
-      if (w < 2) continue;
-      ctx.fillStyle = PALETTE.villageWall;
-      ctx.fillRect(p.x - w / 2, p.y - ht, w, ht);
-      ctx.fillStyle = PALETTE.villageRoof;
-      ctx.beginPath();
-      ctx.moveTo(p.x - w * 0.62, p.y - ht); ctx.lineTo(p.x, p.y - ht * 1.55); ctx.lineTo(p.x + w * 0.62, p.y - ht);
-      ctx.closePath(); ctx.fill();
-    }
-  }
-
-  function drawRingsAndTargets(state, project) {
-    let nextFound = false;
-    for (const r of state.rings) {
-      const p = project(r.x, r.y, r.altitude);
-      if (!p || p.depth > 2600) continue;
-      const rad = RING.radius * p.scale;
-      if (rad < 3) continue;
-      const isNext = !r.passed && !nextFound;
-      if (!r.passed) nextFound = true;
-      ctx.strokeStyle = r.passed ? 'rgba(126,226,160,0.35)' : isNext ? PALETTE.ringNext : PALETTE.ring;
-      ctx.lineWidth = Math.max(2, rad * 0.09);
-      ctx.beginPath();
-      ctx.ellipse(p.x, p.y, rad, rad * 0.92, 0, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
-      ctx.lineWidth = Math.max(1, rad * 0.03);
-      ctx.beginPath(); ctx.ellipse(p.x, p.y, rad * 0.86, rad * 0.79, 0, 0, Math.PI * 2); ctx.stroke();
-    }
-    for (const t of state.targets) {
-      const p = project(t.x, t.y, 0);
-      if (!p || p.depth > 2400) continue;
-      const s = 30 * p.scale;
-      if (s < 2) continue;
-      ctx.fillStyle = t.hit ? '#3a3a3a' : PALETTE.target;
-      ctx.fillRect(p.x - s, p.y - s * 0.8, s * 2, s * 0.8);
-      ctx.beginPath(); ctx.arc(p.x, p.y - s * 0.8, s * 0.62, Math.PI, 0); ctx.fill();
-      ctx.fillStyle = '#ffd9d2';
-      ctx.font = `700 ${Math.max(9, s * 0.55)}px ${FONT}`;
-      ctx.textAlign = 'center';
-      if (!t.hit) ctx.fillText('FUEL', p.x, p.y - s * 1.15);
-    }
-  }
-
-  function drawEffects(state, project) {
-    ctx.strokeStyle = '#ffe9a8';
-    ctx.lineWidth = 2;
-    for (const b of state.bullets) {
-      const p = project(b.x, b.y, b.altitude);
-      if (!p) continue;
-      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y + 7); ctx.stroke();
-    }
-    for (const pt of state.particles) {
-      const p = project(pt.x, pt.y, pt.altitude);
-      if (!p) continue;
-      ctx.fillStyle = pt.kind === 'flak' ? 'rgba(60,60,60,0.8)' : pt.kind === 'spark' ? '#ffe9a8' : '#ff7a3c';
-      const s = Math.min(20, Math.max(1.5, 7 * p.scale * pt.life));
-      ctx.beginPath(); ctx.arc(p.x, p.y, s, 0, Math.PI * 2); ctx.fill();
-    }
-  }
-
-  function drawPlane(state) {
-    const plane = state.plane;
+  function drawAircraft(plane, elapsed) {
     const cx = VIEW.width / 2;
-    const cy = 408 + plane.pitch * 90;
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(-plane.bank * 0.55);
-    // Shadow of speed: blurred propeller arc.
-    ctx.strokeStyle = 'rgba(230,238,244,0.5)';
-    ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.ellipse(0, -64, 10, 30, 0, 0, Math.PI * 2); ctx.stroke();
-    // Main wing.
-    ctx.fillStyle = '#d8542e';
-    ctx.beginPath();
-    ctx.moveTo(-118, 6); ctx.lineTo(-16, -8); ctx.lineTo(16, -8); ctx.lineTo(118, 6); ctx.lineTo(104, 20); ctx.lineTo(-104, 20);
-    ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#b23f1f';
-    ctx.fillRect(-118, 14, 236, 5);
-    // Fuselage, tail first (this is the view from behind).
-    ctx.fillStyle = '#e8e4da';
-    ctx.beginPath(); ctx.ellipse(0, -6, 21, 58, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#c9401f';
-    ctx.beginPath(); ctx.ellipse(0, 34, 15, 24, 0, 0, Math.PI * 2); ctx.fill();
-    // Tailplane and fin.
-    ctx.fillStyle = '#d8542e';
-    ctx.fillRect(-42, 40, 84, 10);
-    ctx.beginPath(); ctx.moveTo(-4, 44); ctx.lineTo(0, 16); ctx.lineTo(4, 44); ctx.closePath(); ctx.fill();
-    // Canopy.
-    ctx.fillStyle = '#274b63';
-    ctx.beginPath(); ctx.ellipse(0, -26, 11, 19, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = 'rgba(190,225,245,0.75)';
-    ctx.beginPath(); ctx.ellipse(-3, -32, 4.5, 9, -0.3, 0, Math.PI * 2); ctx.fill();
-    // Wing roundels and nav lights.
-    ctx.fillStyle = '#f4f1e6';
-    ctx.beginPath(); ctx.arc(-78, 11, 8, 0, Math.PI * 2); ctx.arc(78, 11, 8, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#ff4040'; ctx.beginPath(); ctx.arc(-118, 12, 3.4, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#39e75f'; ctx.beginPath(); ctx.arc(118, 12, 3.4, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-    // Crosshair.
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.arc(cx, 330, 13, 0, Math.PI * 2); ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(cx - 22, 330); ctx.lineTo(cx - 6, 330); ctx.moveTo(cx + 6, 330); ctx.lineTo(cx + 22, 330);
-    ctx.moveTo(cx, 308); ctx.lineTo(cx, 322); ctx.moveTo(cx, 338); ctx.lineTo(cx, 352);
-    ctx.stroke();
+    const cy = 452 + Math.sin(elapsed * 2.1) * 3;
+    context.save();
+    context.translate(cx, cy);
+    context.rotate(plane.bank * 0.55);
+    // Ground shadow first, an ellipse that grounds the plane in the scene.
+    context.fillStyle = 'rgba(20,30,16,0.25)';
+    context.beginPath();
+    context.ellipse(0, 128, 74, 13, 0, 0, Math.PI * 2);
+    context.fill();
+    // Wings, then fuselage over them, then the tail: a built little aeroplane.
+    context.fillStyle = PALETTE.planeAccent;
+    context.beginPath();
+    context.moveTo(-118, 16);
+    context.lineTo(-16, -4);
+    context.lineTo(16, -4);
+    context.lineTo(118, 16);
+    context.lineTo(112, 30);
+    context.lineTo(-112, 30);
+    context.closePath();
+    context.fill();
+    context.fillStyle = PALETTE.planeBody;
+    context.beginPath();
+    context.ellipse(0, -6, 27, 66, 0, 0, Math.PI * 2);
+    context.fill();
+    context.fillStyle = PALETTE.planeAccent;
+    context.fillRect(-34, 44, 68, 13);
+    context.fillRect(-6, 30, 12, 30);
+    // Canopy glass and the spinning propeller's blur disc at the nose.
+    context.fillStyle = PALETTE.planeGlass;
+    context.beginPath();
+    context.ellipse(0, -26, 14, 22, 0, 0, Math.PI * 2);
+    context.fill();
+    context.fillStyle = 'rgba(230,235,240,0.5)';
+    context.beginPath();
+    context.ellipse(0, -64, 30, 7, 0, 0, Math.PI * 2);
+    context.fill();
+    context.fillStyle = '#2b2f36';
+    context.beginPath();
+    context.arc(0, -64, 5, 0, Math.PI * 2);
+    context.fill();
+    // Reticle ahead of the nose, where the guns point.
+    context.strokeStyle = 'rgba(255,255,255,0.85)';
+    context.lineWidth = 2;
+    context.beginPath();
+    context.arc(0, -118, 13, 0, Math.PI * 2);
+    context.stroke();
+    context.beginPath();
+    context.moveTo(0, -140); context.lineTo(0, -131);
+    context.moveTo(0, -105); context.lineTo(0, -96);
+    context.moveTo(-22, -118); context.lineTo(-13, -118);
+    context.moveTo(13, -118); context.lineTo(22, -118);
+    context.stroke();
+    context.restore();
   }
 
-  function gauge(x, y, r, label, needleAngle, ticks, valueText) {
-    ctx.fillStyle = PALETTE.gaugeFace;
-    ctx.strokeStyle = PALETTE.panelEdge;
-    ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.strokeStyle = PALETTE.gaugeTick;
-    ctx.fillStyle = PALETTE.gaugeTick;
-    ctx.lineWidth = 1.4;
-    for (let i = 0; i < ticks.length; i += 1) {
-      const a = ticks[i];
-      ctx.beginPath();
-      ctx.moveTo(x + Math.sin(a) * (r - 7), y - Math.cos(a) * (r - 7));
-      ctx.lineTo(x + Math.sin(a) * (r - 2), y - Math.cos(a) * (r - 2));
-      ctx.stroke();
+  function drawHud(state, nextRing) {
+    const plane = state.plane;
+    context.fillStyle = 'rgba(10,16,26,0.82)';
+    context.fillRect(0, 0, VIEW.width, 46);
+    context.textBaseline = 'middle';
+    const altFt = Math.round(plane.altitude * 3.281);
+    const spdKt = Math.round(plane.speed * 1.944);
+    text(`ALT ${altFt} ft`, 22, 24, 24, PALETTE.text, 'left');
+    text(`SPD ${spdKt} kt`, 218, 24, 24, PALETTE.text, 'left');
+    text(`HDG ${String(headingDegrees(plane.heading)).padStart(3, '0')}°`, 408, 24, 24, PALETTE.text, 'left');
+    text(MISSIONS[state.missionIndex].name, VIEW.width / 2, 24, 22, PALETTE.text, 'center');
+    let objective = '';
+    if (nextRing !== null) {
+      const dist = Math.round(Math.hypot(nextRing.x - plane.x, nextRing.y - plane.y));
+      objective = `Rings ${state.ringsPassed}/${state.rings.length} · Next ring ${dist} m`;
+    } else if (state.targets.some((target) => target.alive)) {
+      const left = state.targets.filter((target) => target.alive).length;
+      objective = `Targets left ${left}`;
+    } else if (MISSIONS[state.missionIndex].landing) {
+      objective = 'LAND on the runway — slow, low, lined up';
     }
-    ctx.strokeStyle = PALETTE.gaugeNeedle;
-    ctx.lineWidth = 2.6;
-    ctx.beginPath(); ctx.moveTo(x, y);
-    ctx.lineTo(x + Math.sin(needleAngle) * (r - 9), y - Math.cos(needleAngle) * (r - 9)); ctx.stroke();
-    ctx.fillStyle = PALETTE.gaugeGlow;
-    ctx.beginPath(); ctx.arc(x, y, 3, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = PALETTE.muted;
-    ctx.font = `600 9px ${FONT}`; ctx.textAlign = 'center';
-    ctx.fillText(label, x, y + r + 12);
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `700 11px ${FONT}`;
-    ctx.fillText(valueText, x, y + r * 0.52);
+    text(`${objective} · SCORE ${state.score}`, VIEW.width - 22, 24, 21, PALETTE.text, 'right');
+    if (state.bannerTimer > 0) {
+      text(state.banner, VIEW.width / 2, 92, 40, PALETTE.warn, 'center');
+      text(state.message, VIEW.width / 2, 128, 20, PALETTE.text, 'center');
+    } else if (state.message && state.missionIndex === 2 && nextRing === null) {
+      text(state.message, VIEW.width / 2, 84, 19, PALETTE.warn, 'center');
+    }
+    if (plane.stalled) text('STALL', VIEW.width / 2, 168, 34, PALETTE.bad, 'center');
+    else if (state.fuel <= 25 && state.fuel > 0) text('LOW FUEL', VIEW.width / 2, 168, 26, PALETTE.warn, 'center');
+    else if (state.fuel <= 0) text('ENGINE OUT — GLIDE', VIEW.width / 2, 168, 26, PALETTE.bad, 'center');
+  }
+
+  function gauge(cx, cy, radius, label, valueText, needleAngle) {
+    context.fillStyle = PALETTE.gaugeFace;
+    context.beginPath();
+    context.arc(cx, cy, radius, 0, Math.PI * 2);
+    context.fill();
+    context.strokeStyle = PALETTE.panelEdge;
+    context.lineWidth = 3;
+    context.stroke();
+    context.strokeStyle = PALETTE.gaugeTick;
+    context.lineWidth = 2;
+    for (let i = 0; i < 12; i += 1) {
+      const angle = (i / 12) * Math.PI * 2;
+      context.beginPath();
+      context.moveTo(cx + Math.sin(angle) * (radius - 9), cy - Math.cos(angle) * (radius - 9));
+      context.lineTo(cx + Math.sin(angle) * (radius - 3), cy - Math.cos(angle) * (radius - 3));
+      context.stroke();
+    }
+    context.strokeStyle = PALETTE.needle;
+    context.lineWidth = 3.5;
+    context.beginPath();
+    context.moveTo(cx, cy);
+    context.lineTo(cx + Math.sin(needleAngle) * (radius - 12), cy - Math.cos(needleAngle) * (radius - 12));
+    context.stroke();
+    context.fillStyle = PALETTE.text;
+    context.beginPath();
+    context.arc(cx, cy, 4, 0, Math.PI * 2);
+    context.fill();
+    text(valueText, cx, cy + radius * 0.52, 17, PALETTE.text, 'center');
+    text(label, cx, cy + radius + 15, 12, PALETTE.muted, 'center');
   }
 
   function drawPanel(state) {
     const plane = state.plane;
-    ctx.fillStyle = PALETTE.panel;
-    ctx.fillRect(0, 566, VIEW.width, 154);
-    ctx.fillStyle = PALETTE.panelEdge;
-    ctx.fillRect(0, 566, VIEW.width, 3);
-    const cy = 632;
-    const r = 46;
-    const speedKt = Math.round(plane.speed * 1.944);
+    const top = VIEW.height - PANEL_HEIGHT;
+    context.fillStyle = PALETTE.panel;
+    context.fillRect(0, top, VIEW.width, PANEL_HEIGHT);
+    context.fillStyle = PALETTE.panelEdge;
+    context.fillRect(0, top, VIEW.width, 3);
+    const cy = top + 62;
+    const spdKt = Math.round(plane.speed * 1.944);
     const altFt = Math.round(plane.altitude * 3.281);
-    const hdg = ((Math.round(plane.heading * 180 / Math.PI) % 360) + 360) % 360;
-    gauge(150, cy, r, 'AIRSPEED KT', -2.2 + (plane.speed / 110) * 4.4, [-2.2, -1.1, 0, 1.1, 2.2], String(speedKt));
-    gauge(330, cy, r, 'ALTITUDE FT', -2.2 + Math.min(1, plane.altitude / 900) * 4.4, [-2.2, -1.1, 0, 1.1, 2.2], String(altFt));
-    // Artificial horizon.
-    ctx.save();
-    ctx.beginPath(); ctx.arc(520, cy, r, 0, Math.PI * 2); ctx.clip();
-    ctx.fillStyle = '#2e6db4'; ctx.fillRect(520 - r, cy - r, r * 2, r * 2);
-    ctx.translate(520, cy);
-    ctx.rotate(plane.bank);
-    ctx.fillStyle = '#7a5a36';
-    ctx.fillRect(-r, plane.pitch * 60, r * 2, r * 2);
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.4;
-    ctx.beginPath(); ctx.moveTo(-r, plane.pitch * 60); ctx.lineTo(r, plane.pitch * 60); ctx.stroke();
-    ctx.restore();
-    ctx.strokeStyle = PALETTE.panelEdge; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(520, cy, r, 0, Math.PI * 2); ctx.stroke();
-    ctx.strokeStyle = PALETTE.gaugeNeedle; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.moveTo(520 - 16, cy); ctx.lineTo(520 - 5, cy); ctx.moveTo(520 + 5, cy); ctx.lineTo(520 + 16, cy); ctx.stroke();
-    ctx.fillStyle = PALETTE.muted; ctx.font = `600 9px ${FONT}`; ctx.textAlign = 'center';
-    ctx.fillText('ATTITUDE', 520, cy + r + 12);
-    gauge(700, cy, r, 'HEADING', plane.heading, [0, Math.PI / 2, Math.PI, -Math.PI / 2], `${hdg}°`);
+    gauge(120, cy, 46, 'AIRSPEED KT', String(spdKt), (spdKt / 240) * Math.PI * 1.5 - Math.PI * 0.75 + Math.PI * 0.25);
+    gauge(300, cy, 46, 'ALTITUDE FT', String(altFt), (altFt / 3000) * Math.PI * 2);
+    // Attitude indicator: a horizon disc that rolls and pitches with the plane.
+    context.save();
+    context.beginPath();
+    context.arc(480, cy, 46, 0, Math.PI * 2);
+    context.clip();
+    context.translate(480, cy);
+    context.rotate(-plane.bank);
+    context.fillStyle = '#3a7bd0';
+    context.fillRect(-52, -52 + plane.pitch * 18, 104, 52 - plane.pitch * 18 + 2);
+    context.fillStyle = '#7a5a38';
+    context.fillRect(-52, plane.pitch * 18, 104, 52);
+    context.fillStyle = '#ffffff';
+    context.fillRect(-52, plane.pitch * 18 - 1, 104, 2);
+    context.restore();
+    context.strokeStyle = PALETTE.warn;
+    context.lineWidth = 3;
+    context.beginPath();
+    context.moveTo(480 - 20, cy); context.lineTo(480 - 6, cy);
+    context.moveTo(480 + 6, cy); context.lineTo(480 + 20, cy);
+    context.stroke();
+    context.strokeStyle = PALETTE.panelEdge;
+    context.beginPath();
+    context.arc(480, cy, 46, 0, Math.PI * 2);
+    context.stroke();
+    text('ATTITUDE', 480, cy + 61, 12, PALETTE.muted, 'center');
+    gauge(660, cy, 46, 'HEADING', `${headingDegrees(plane.heading)}°`, (headingDegrees(plane.heading) * Math.PI) / 180);
     // Throttle quadrant.
-    ctx.fillStyle = PALETTE.gaugeFace;
-    ctx.fillRect(800, 588, 26, 92);
-    ctx.fillStyle = PALETTE.gaugeGlow;
-    ctx.fillRect(803, 588 + 88 * (1 - plane.throttle), 20, 88 * plane.throttle + 2);
-    ctx.fillStyle = PALETTE.muted; ctx.font = `600 9px ${FONT}`; ctx.textAlign = 'center';
-    ctx.fillText('THROTTLE', 813, 694);
-    // Fuel and hull.
-    function bar(x, y, w, frac, colour, label) {
-      ctx.fillStyle = '#0c0f13'; ctx.fillRect(x, y, w, 13);
-      ctx.fillStyle = colour; ctx.fillRect(x + 1, y + 1, (w - 2) * Math.max(0, frac), 11);
-      ctx.fillStyle = PALETTE.muted; ctx.font = `600 9px ${FONT}`; ctx.textAlign = 'left';
-      ctx.fillText(label, x, y - 4);
-    }
-    bar(880, 606, 330, plane.fuel / 100, plane.fuel < 22 ? PALETTE.warn : '#e8a33c', `FUEL ${Math.max(0, Math.round(plane.fuel))}%`);
-    bar(880, 646, 330, plane.hull / 100, plane.hull < 35 ? PALETTE.warn : PALETTE.gaugeGlow, `HULL ${Math.max(0, Math.round(plane.hull))}%`);
-    ctx.fillStyle = PALETTE.muted; ctx.font = `11px ${FONT}`; ctx.textAlign = 'left';
-    ctx.fillText('A/D bank · W/S pitch · Shift/Ctrl throttle · Space fire', 880, 692);
+    context.fillStyle = PALETTE.gaugeFace;
+    context.fillRect(760, top + 18, 22, 96);
+    context.fillStyle = PALETTE.good;
+    context.fillRect(760, top + 18 + 96 * (1 - plane.throttle), 22, 96 * plane.throttle);
+    text('THROTTLE', 771, top + 129, 12, PALETTE.muted, 'center');
+    // Fuel and hull bars, the two numbers that turn a sortie into decisions.
+    drawBar(830, top + 30, 'FUEL', state.fuel, state.fuel <= 25 ? PALETTE.bad : PALETTE.warn);
+    drawBar(830, top + 74, 'HULL', state.hull, state.hull <= 35 ? PALETTE.bad : PALETTE.good);
+    text('A/D bank · W/S pitch · Shift/Ctrl throttle · Space fire', 1055, top + 126, 15, PALETTE.muted, 'center');
   }
 
-  function drawHud(state, objective) {
-    const plane = state.plane;
-    ctx.fillStyle = 'rgba(10,14,20,0.62)';
-    ctx.fillRect(0, 0, VIEW.width, 46);
-    const speedKt = Math.round(plane.speed * 1.944);
-    const altFt = Math.round(plane.altitude * 3.281);
-    const hdg = ((Math.round(plane.heading * 180 / Math.PI) % 360) + 360) % 360;
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `700 19px ${FONT}`; ctx.textAlign = 'left';
-    ctx.fillText(`ALT ${altFt} ft`, 18, 30);
-    ctx.fillText(`SPD ${speedKt} kt`, 190, 30);
-    ctx.fillText(`HDG ${String(hdg).padStart(3, '0')}°`, 360, 30);
-    const mission = MISSIONS[state.missionIndex];
-    const ringsDone = state.rings.filter((r) => r.passed).length;
-    const targetsDone = state.targets.filter((t) => t.hit).length;
-    ctx.font = `600 15px ${FONT}`;
-    ctx.fillText(mission.name, 540, 30);
-    ctx.textAlign = 'right';
-    ctx.fillText(`Rings ${ringsDone}/${state.rings.length}${state.targets.length ? ` · Targets ${targetsDone}/${state.targets.length}` : ''} · SCORE ${state.score}`, 1262, 30);
-    ctx.textAlign = 'left';
-    if (objective) {
-      const bearing = Math.atan2(objective.x - plane.x, -(objective.y - plane.y));
-      const diff = wrapAngle(bearing - plane.heading);
-      const dist = Math.round(Math.hypot(objective.x - plane.x, objective.y - plane.y));
-      ctx.save();
-      ctx.translate(640, 66);
-      ctx.rotate(diff);
-      ctx.fillStyle = PALETTE.ringNext;
-      ctx.beginPath(); ctx.moveTo(0, -11); ctx.lineTo(7, 7); ctx.lineTo(-7, 7); ctx.closePath(); ctx.fill();
-      ctx.restore();
-      ctx.fillStyle = PALETTE.text;
-      ctx.font = `600 13px ${FONT}`; ctx.textAlign = 'center';
-      ctx.fillText(`${objective.label} · ${dist} m`, 640, 92);
-    }
-    if (state.warning) {
-      ctx.fillStyle = PALETTE.warn;
-      ctx.font = `800 22px ${FONT}`; ctx.textAlign = 'center';
-      ctx.fillText(`⚠ ${state.warning}`, 640, 128);
-    }
-    if (state.message && state.messageTime > 0) {
-      ctx.fillStyle = 'rgba(10,14,20,0.55)';
-      const w = ctx.measureText(state.message).width + 36;
-      ctx.font = `600 16px ${FONT}`;
-      ctx.fillRect(640 - w / 2, 470, w, 34);
-      ctx.fillStyle = PALETTE.text; ctx.textAlign = 'center';
-      ctx.fillText(state.message, 640, 493);
-    }
+  function drawBar(x, y, label, value, color) {
+    text(label, x, y + 8, 14, PALETTE.muted, 'left');
+    context.fillStyle = PALETTE.gaugeFace;
+    context.fillRect(x + 52, y, 300, 17);
+    context.fillStyle = color;
+    context.fillRect(x + 52, y, 300 * Math.max(0, value) / 100, 17);
+    text(`${Math.round(value)}%`, x + 366, y + 9, 14, PALETTE.text, 'left');
   }
 
-  function overlay(title, lines, accent) {
-    ctx.fillStyle = 'rgba(8,12,18,0.66)';
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    ctx.fillStyle = accent || PALETTE.text;
-    ctx.font = `800 54px ${FONT}`; ctx.textAlign = 'center';
-    ctx.fillText(title, 640, 218);
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `17px ${FONT}`;
-    lines.forEach((line, i) => ctx.fillText(line, 640, 268 + i * 27));
+  function drawPanelScreen(title, lines, prompt, color) {
+    context.fillStyle = 'rgba(10,14,20,0.78)';
+    context.fillRect(290, 128, 700, 330);
+    context.strokeStyle = PALETTE.panelEdge;
+    context.lineWidth = 2;
+    context.strokeRect(290, 128, 700, 330);
+    context.textBaseline = 'middle';
+    text(title, VIEW.width / 2, 188, 46, color, 'center');
+    lines.forEach((line, index) => {
+      text(line, VIEW.width / 2, 248 + index * 34, 21, PALETTE.text, 'center');
+    });
+    text(prompt, VIEW.width / 2, 420, 22, PALETTE.warn, 'center');
   }
 
-  function draw(state, screen, best, objective) {
-    const project = makeProjector(state.plane);
+  /** Paint one frame of the named screen over the live world. */
+  function draw(state, screen, best, nextRing) {
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.fillStyle = '#0b0e13';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
+    context.save();
+    // The whole world leans a little with the bank; the aircraft leans more.
+    context.translate(VIEW.width / 2, 330);
+    context.rotate(-state.plane.bank * 0.12);
+    context.translate(-VIEW.width / 2, -330);
     drawSky(state.plane);
-    drawGround(state.plane, project);
-    drawRunway(project);
-    drawVillage(project);
-    drawRingsAndTargets(state, project);
-    drawEffects(state, project);
-    drawPlane(state);
+    drawGround(state.plane);
+    drawCourse(state.plane, state, nextRing);
+    context.restore();
+    drawAircraft(state.plane, state.elapsed);
+    drawHud(state, nextRing);
     drawPanel(state);
-    drawHud(state, screen === SCREEN_PLAY || screen === SCREEN_PAUSED ? objective : objective);
     if (screen === SCREEN_TITLE) {
-      overlay('SKYWARD POST', [
-        'A valley mail run in a little orange aeroplane.',
-        '',
-        ...MISSIONS.map((m) => `${m.name} — ${m.brief}`),
-        '',
-        'A/D or mouse: bank & turn · W/S: climb & dive · Shift/Ctrl: throttle',
-        'Space: fire · P: pause · M: mute · R: restart',
-        '',
-        'Press Enter or click to take off',
-      ]);
+      drawPanelScreen('SKYWARD POST', [
+        'The valley mail run, in three sorties.',
+        'Rings, strafing runs, a storm — and a landing to finish.',
+        `Best score so far: ${best}`,
+      ], 'Press Enter or click to take off', PALETTE.text);
     } else if (screen === SCREEN_PAUSED) {
-      overlay('PAUSED', ['Press P or Enter to keep flying']);
+      drawPanelScreen('Paused', ['The post waits with you.'], 'Press P to fly on', PALETTE.text);
     } else if (screen === SCREEN_OVER) {
-      overlay('CRASHED', [state.endReason, '', `Score ${state.score} · Best ${best}`, '', 'Press Enter or R to fly again'], PALETTE.warn);
+      drawPanelScreen('Crashed', [
+        state.crashReason || 'The aeroplane is down.',
+        `Score ${state.score} · Best ${best}`,
+      ], 'Press R or Enter to fly again', PALETTE.bad);
     } else if (screen === SCREEN_WON) {
-      overlay('DELIVERED!', [state.endReason, '', `Final score ${state.score} · Best ${best}`, '', 'Press Enter or R to fly the valley again'], PALETTE.good);
+      drawPanelScreen('Delivered!', [
+        'All three sorties flown and a clean landing.',
+        `Final score ${state.score} · Best ${best}`,
+      ], 'Press R or Enter to fly again', PALETTE.good);
     }
   }
 
+  resize();
+  window.addEventListener('resize', resize);
   return { draw };
 }
